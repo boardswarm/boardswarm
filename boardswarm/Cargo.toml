@@ -38,7 +38,7 @@ axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 nusb = "0.1.14"
 dfu-nusb = "0.1.0"
 mediatek-brom = { version = "0.2.0", features = ["tokio"] }
-fastboot-protocol = "0.3.1"
+fastboot-protocol = "0.4.1"
 android-sparse-image = "0.2.0"
 tower-oauth2-resource-server = "0.13.0"
 reqwest = { version = "0.13" }
