@@ -132,7 +132,7 @@ async fn write_aimg<W: AsyncWriteExt + AsyncSeekExt + Unpin>(
         let out_size = chunk.out_size(&header);
         match chunk.chunk_type {
             android_sparse_image::ChunkType::Raw => {
-                let mut raw = (&mut f).take(out_size as u64);
+                let mut raw = (&mut f).take(out_size);
                 tokio::io::copy(&mut raw, &mut io).await?;
             }
             android_sparse_image::ChunkType::Fill => {

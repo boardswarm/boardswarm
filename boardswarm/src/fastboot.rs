@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use android_sparse_image::{CHUNK_HEADER_BYTES_LEN, ChunkHeader, FILE_HEADER_BYTES_LEN};
+use android_sparse_image::{
+    CHUNK_HEADER_BYTES_LEN, ChunkHeader, ChunkHeaderError, DEFAULT_BLOCKSIZE as FASTBOOT_BLOCKSIZE,
+    FILE_HEADER_BYTES_LEN,
+};
 use anyhow::Context;
 use bytes::{Bytes, BytesMut};
 use fastboot_protocol::nusb::{DownloadError, NusbFastBoot};
@@ -113,8 +116,6 @@ pub async fn start_provider(name: String, parameters: Option<serde_yaml::Value>,
     }
 }
 
-const FASTBOOT_BLOCKSIZE: usize = 4096;
-
 fn fastboot_volume_target<S: Into<String>>(target: S, size: Option<u64>) -> VolumeTargetInfo {
     VolumeTargetInfo {
         name: target.into(),
@@ -122,7 +123,7 @@ fn fastboot_volume_target<S: Into<String>>(target: S, size: Option<u64>) -> Volu
         writable: true,
         seekable: true,
         size,
-        blocksize: Some(FASTBOOT_BLOCKSIZE as u32),
+        blocksize: Some(FASTBOOT_BLOCKSIZE.get()),
     }
 }
 
@@ -203,23 +204,24 @@ struct FastbootChunk {
 
 impl FastbootChunk {
     // Start offset in bytes
-    fn offset_bytes(&self) -> usize {
-        self.offset as usize * FASTBOOT_BLOCKSIZE
+    fn offset_bytes(&self) -> u64 {
+        self.offset as u64 * (FASTBOOT_BLOCKSIZE.get() as u64)
     }
 
     // Data amount in bytes
-    fn data_bytes(&self) -> usize {
-        self.data.iter().map(Bytes::len).sum()
+    fn data_bytes(&self) -> u64 {
+        self.data.iter().map(|b| b.len() as u64).sum()
     }
 
     // End in bytes
-    fn end_bytes(&self) -> usize {
+    fn end_bytes(&self) -> u64 {
         self.offset_bytes() + self.data_bytes()
     }
 
     // Data in blocks padded up to whole blocksizes
     fn blocks(&self) -> u32 {
-        self.data_bytes().div_ceil(FASTBOOT_BLOCKSIZE) as u32
+        self.data_bytes()
+            .div_ceil(u64::from(FASTBOOT_BLOCKSIZE.get())) as u32
     }
 
     // End in blocks padded up to whole blocksizes
@@ -228,9 +230,13 @@ impl FastbootChunk {
     }
 
     // Padding required at the end in bytes
-    fn end_padding(&self) -> usize {
-        let rem = self.data_bytes() % FASTBOOT_BLOCKSIZE;
-        if rem > 0 { FASTBOOT_BLOCKSIZE - rem } else { 0 }
+    fn end_padding(&self) -> u64 {
+        let rem = self.data_bytes() % (FASTBOOT_BLOCKSIZE.get() as u64);
+        if rem > 0 {
+            u64::from(FASTBOOT_BLOCKSIZE.get()) - rem
+        } else {
+            0
+        }
     }
 }
 
@@ -278,7 +284,7 @@ impl FastbootData {
                 } else {
                     CHUNK_HEADER_BYTES_LEN
                 }
-                + chunk.data.iter().map(|d| d.len().next_multiple_of(FASTBOOT_BLOCKSIZE )).sum::<usize>()
+                + chunk.data.iter().map(|d| d.len().next_multiple_of(FASTBOOT_BLOCKSIZE.get() as usize )).sum::<usize>()
              ).sum::<usize>()
     }
 
@@ -291,12 +297,13 @@ impl FastbootData {
     }
 
     // Try to append as much data as possible  at a given offset;
-    fn append(&mut self, offset: usize, data: &mut Bytes, max_size: usize) -> bool {
+    fn append(&mut self, offset: u64, data: &mut Bytes, max_size: usize) -> bool {
         let remaining = max_size - self.flash_size();
         if let Some(last) = self.chunks.last_mut() {
             let end = last.end_bytes();
             if end == offset {
-                let remaining = (remaining / FASTBOOT_BLOCKSIZE) * FASTBOOT_BLOCKSIZE;
+                let remaining = (remaining / FASTBOOT_BLOCKSIZE.get() as usize)
+                    * (FASTBOOT_BLOCKSIZE.get() as usize);
                 last.data.push(data.split_to(data.len().min(remaining)));
                 return true;
             }
@@ -311,16 +318,20 @@ impl FastbootData {
         // raw chunk
         let remaining = remaining.saturating_sub(2 * CHUNK_HEADER_BYTES_LEN);
         // If we can't add a block..
-        if remaining < FASTBOOT_BLOCKSIZE {
+        if remaining < (FASTBOOT_BLOCKSIZE.get() as usize) {
             return false;
         }
 
-        let block_offset = offset / FASTBOOT_BLOCKSIZE;
-        let remaining = (remaining / FASTBOOT_BLOCKSIZE) * FASTBOOT_BLOCKSIZE;
-        let rem = offset % FASTBOOT_BLOCKSIZE;
+        let block_offset = offset / (FASTBOOT_BLOCKSIZE.get() as u64);
+        let remaining =
+            (remaining / FASTBOOT_BLOCKSIZE.get() as usize) * (FASTBOOT_BLOCKSIZE.get() as usize);
+        let rem = offset % (FASTBOOT_BLOCKSIZE.get() as u64);
         let data = if rem > 0 {
-            let padding = BytesMut::zeroed(rem).into();
-            vec![padding, data.split_to(data.len().min(remaining - rem))]
+            let padding = BytesMut::zeroed(rem as usize).into();
+            vec![
+                padding,
+                data.split_to(data.len().min(remaining - (rem as usize))),
+            ]
         } else {
             vec![data.split_to(data.len().min(remaining))]
         };
@@ -338,22 +349,32 @@ enum FastbootCommand {
     Flash {
         target: String,
         data: FastbootData,
-        result: oneshot::Sender<Result<(), fastboot_protocol::nusb::DownloadError>>,
+        result: oneshot::Sender<Result<(), FastBootError>>,
     },
     Probe {
         target: String,
-        result: oneshot::Sender<Result<VolumeTargetInfo, fastboot_protocol::nusb::DownloadError>>,
+        result: oneshot::Sender<Result<VolumeTargetInfo, FastBootError>>,
     },
     Erase {
         target: String,
-        result: oneshot::Sender<Result<(), fastboot_protocol::nusb::NusbFastBootError>>,
+        result: oneshot::Sender<Result<(), FastBootError>>,
     },
     Continue {
-        result: oneshot::Sender<Result<(), fastboot_protocol::nusb::NusbFastBootError>>,
+        result: oneshot::Sender<Result<(), FastBootError>>,
     },
     Ping {
         sender: oneshot::Sender<()>,
     },
+}
+
+#[derive(thiserror::Error, Debug)]
+enum FastBootError {
+    #[error("Fastboot error: {0}")]
+    Fastboot(#[from] fastboot_protocol::nusb::NusbFastBootError),
+    #[error("Download failure: {0}")]
+    Download(#[from] fastboot_protocol::nusb::DownloadError),
+    #[error("Trying to create invalid chunk header: {0}")]
+    ChunkHeader(#[from] ChunkHeaderError),
 }
 
 async fn process(
@@ -373,7 +394,7 @@ async fn process(
                     has_stage: bool,
                     target: &str,
                     data: FastbootData,
-                ) -> Result<(), fastboot_protocol::nusb::DownloadError> {
+                ) -> Result<(), FastBootError> {
                     let chunk = &data.chunks[0];
                     let mut download = fastboot.download(chunk.data_bytes() as u32).await?;
                     for d in &chunk.data {
@@ -391,11 +412,11 @@ async fn process(
                     has_stage: bool,
                     target: &str,
                     data: FastbootData,
-                ) -> Result<(), fastboot_protocol::nusb::DownloadError> {
+                ) -> Result<(), FastBootError> {
                     let size = data.flash_size() as u32;
                     let mut download = fastboot.download(size).await?;
                     let header = android_sparse_image::FileHeader {
-                        block_size: FASTBOOT_BLOCKSIZE as u32,
+                        block_size: FASTBOOT_BLOCKSIZE,
                         blocks: data.expanded_blocks(),
                         chunks: data.flash_chunks(),
                         checksum: 0,
@@ -408,8 +429,7 @@ async fn process(
                             let dontcare = ChunkHeader::new_dontcare(chunk.offset - offset);
                             download.extend_from_slice(&dontcare.to_bytes()).await?;
                         }
-                        let header =
-                            ChunkHeader::new_raw(chunk.blocks(), FASTBOOT_BLOCKSIZE as u32);
+                        let header = ChunkHeader::new_raw(chunk.blocks(), FASTBOOT_BLOCKSIZE)?;
                         download.extend_from_slice(&header.to_bytes()).await?;
                         for d in &chunk.data {
                             download.extend_from_slice(d).await?;
@@ -417,7 +437,7 @@ async fn process(
                         match chunk.end_padding() {
                             0 => (),
                             v => {
-                                let d = BytesMut::zeroed(v);
+                                let d = BytesMut::zeroed(v as usize);
                                 download.extend_from_slice(&d).await?;
                             }
                         }
@@ -467,7 +487,7 @@ async fn process(
                     debug!("Probing via dummy empty flash");
                     if let Err(e) = do_dummy_flash(&mut fastboot, &target).await {
                         debug!("target {target} not found: {e}");
-                        let _ = result.send(Err(e));
+                        let _ = result.send(Err(e.into()));
                         continue;
                     };
                 }
@@ -480,7 +500,7 @@ async fn process(
                     Ok(()) => debug!("Erasing {target}"),
                     Err(ref e) => debug!("Erasing {target} failed: {e}"),
                 }
-                let _ = result.send(r);
+                let _ = result.send(r.map_err(Into::into));
             }
             FastbootCommand::Continue { result } => {
                 let r = fastboot.continue_boot().await;
@@ -488,7 +508,7 @@ async fn process(
                     Ok(()) => debug!("Continue boot"),
                     Err(ref e) => debug!("Continue boot failed: {e}"),
                 }
-                let _ = result.send(r);
+                let _ = result.send(r.map_err(Into::into));
             }
             FastbootCommand::Ping { sender } => {
                 let _ = sender.send(());
@@ -497,9 +517,7 @@ async fn process(
     }
 }
 
-struct FlashResult(
-    tokio::sync::oneshot::Receiver<Result<(), fastboot_protocol::nusb::DownloadError>>,
-);
+struct FlashResult(tokio::sync::oneshot::Receiver<Result<(), FastBootError>>);
 
 impl FlashResult {
     async fn result(self) -> Result<(), tonic::Status> {
@@ -665,13 +683,14 @@ const FLASH_THRESHOLD: usize = 16 * 1024 * 1024;
 impl VolumeTarget for FastbootVolumeTarget {
     async fn write(&mut self, mut data: Bytes, offset: u64, completion: crate::WriteCompletion) {
         let len = data.len();
-        let threshold = FLASH_THRESHOLD.min(self.max_download as usize - 2 * FASTBOOT_BLOCKSIZE);
+        let threshold =
+            FLASH_THRESHOLD.min(self.max_download as usize - 2 * FASTBOOT_BLOCKSIZE.get() as usize);
         let mut flashes = vec![];
 
         while !data.is_empty() {
-            let appended =
-                self.buffered
-                    .append(offset as usize, &mut data, self.max_download as usize);
+            let appended = self
+                .buffered
+                .append(offset, &mut data, self.max_download as usize);
             if !appended || self.buffered.flash_size() > threshold {
                 let buffer = std::mem::take(&mut self.buffered);
                 match self.device.flash(&self.target, buffer).await {
