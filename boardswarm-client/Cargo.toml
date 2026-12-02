@@ -11,7 +11,7 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow = "1.0.68"
-bytes = "1.10.1"
+bytes = "1.11.1"
 futures = "0.3.31"
 boardswarm-protocol = { version = "0.0.1", path = "../boardswarm-protocol" }
 tokio.workspace = true
@@ -26,4 +26,4 @@ serde_yaml = "0.9.25"
 oauth2 = { version = "5.0.0-rc.1", default-features = false, features = ["reqwest"] }
 reqwest = { version = "0.12.15",  default-features = false, features = ["json", "rustls-tls-native-roots-no-provider" ] }
 async-trait = "0.1.88"
-url = { version = "2.5.3", features = ["serde"] }
+url = { version = "2.5.9", features = ["serde"] }

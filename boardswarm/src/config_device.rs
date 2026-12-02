@@ -186,7 +186,9 @@ impl Device {
         {
             match change {
                 registry::RegistryChange::Added { id, item } => add_item_with(items, id, item, f),
-                registry::RegistryChange::Removed(id) => {
+                registry::RegistryChange::Removed(id) =>
+                {
+                    #[allow(clippy::unnecessary_fold, reason = "unset_if_matched has side-effects")]
                     items.fold(false, |changed, c| c.unset_if_matches(id) || changed)
                 }
             }

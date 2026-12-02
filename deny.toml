@@ -8,7 +8,12 @@ feature-depth = 1
 
 [advisories]
 ignore = [
-{ id = "RUSTSEC-2023-0071", reason = "No patch is available." }
+{ id = "RUSTSEC-2024-0449",
+  reason = "Port to serde-saphyr uses to be done later" },
+{ id = "RUSTSEC-2026-0542",
+  reason = "Port to jiffy to be done later" },
+{ id = "RUSTSEC-2026-0543",
+  reason = "Port to jiffy to be done later" }
 ]
 
 [licenses]
