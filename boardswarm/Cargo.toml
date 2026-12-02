@@ -28,7 +28,7 @@ tokio-util = { version = "0.7.4", features = ["compat"]}
 tonic = "0.14"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
-url = "2.5.3"
+url = "2.5.9"
 erased-serde = "0.4.4"
 tokio-stream = { version = "0.1.16", features = ["sync"] }
 boardswarm-client = { version = "0.0.1", path = "../boardswarm-client" }
