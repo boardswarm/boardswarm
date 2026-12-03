@@ -355,6 +355,7 @@ dependencies = [
  "boardswarm-protocol",
  "bytes",
  "clap",
+ "dfu-core",
  "dfu-nusb",
  "erased-serde",
  "fastboot-protocol",
