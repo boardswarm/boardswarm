@@ -137,8 +137,10 @@ async fn setup_volume(
     mut properties: Properties,
 ) -> anyhow::Result<()> {
     let info = crate::utils::nusb_info_from_bus_dev(busnum, devnum)
+        .await
         .ok_or_else(|| anyhow::anyhow!("Failed to find fastboot device"))?;
     let mut fb = fastboot_protocol::nusb::NusbFastBoot::from_info(&info)
+        .await
         .context("Failed to setup fastboot device")?;
 
     let vars = fb.get_all_vars().await.unwrap_or_else(|e| {
