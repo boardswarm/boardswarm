@@ -84,7 +84,7 @@ pub enum RockUsbError {
     #[error("Rockusb usb error: {0}")]
     RockUsb(#[from] rockusb::device::Error<rockusb::nusb::TransferError>),
     #[error("Rockusb device not available: {0}")]
-    RockDeviceUnavailable(#[from] rockusb::nusb::DeviceUnavalable),
+    RockDeviceUnavailable(#[from] rockusb::nusb::DeviceUnavailable),
 }
 
 impl From<RockUsbError> for tonic::Status {
@@ -353,15 +353,15 @@ enum RockUsbIO {
     Flush(oneshot::Sender<Result<(), std::io::Error>>),
 }
 
-fn open_device(info: DeviceInfo) -> Result<Device, RockUsbError> {
-    Ok(Device::from_usb_device_info(info)?)
+async fn open_device(info: DeviceInfo) -> Result<Device, RockUsbError> {
+    Ok(Device::from_usb_device_info(info).await?)
 }
 
 async fn handle_io(
     info: DeviceInfo,
     tx: oneshot::Sender<Result<mpsc::Sender<RockUsbIO>, RockUsbError>>,
 ) {
-    let transport = match open_device(info) {
+    let transport = match open_device(info).await {
         Ok(t) => t,
         Err(e) => {
             let _ = tx.send(Err(e));
@@ -409,7 +409,7 @@ async fn handle_io(
 }
 
 async fn determine_mode(device: DeviceInfo) -> Result<RockUsbMode, RockUsbError> {
-    let mut transport = open_device(device)?;
+    let mut transport = open_device(device).await?;
     match transport.flash_info().await {
         Ok(info) => {
             let name = transport
@@ -428,13 +428,13 @@ async fn write_maskrom_area(
     area: u16,
     data: Bytes,
 ) -> Result<(), RockUsbError> {
-    let mut transport = open_device(device)?;
+    let mut transport = open_device(device).await?;
     transport.write_maskrom_area(area, &data).await?;
     Ok(())
 }
 
 async fn rockusb_task(bus: u8, dev: u8, mut commands: mpsc::Receiver<RockUsbCommand>) {
-    let Some(info) = crate::utils::nusb_info_from_bus_dev(bus, dev) else {
+    let Some(info) = crate::utils::nusb_info_from_bus_dev(bus, dev).await else {
         warn!(
             "Failed to start task for usb device {}/{}, not found",
             bus, dev

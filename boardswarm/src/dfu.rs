@@ -2,7 +2,7 @@ use std::{collections::HashMap, time::Duration};
 
 use anyhow::bail;
 use bytes::Bytes;
-use dfu_nusb::{DfuASync, DfuNusb};
+use dfu_nusb::DfuNusb;
 use futures::StreamExt;
 use nusb::descriptors::language_id::US_ENGLISH;
 use tokio::sync::{
@@ -190,10 +190,9 @@ struct DfuData {
 }
 
 impl DfuData {
-    fn open(&self, interface: &DfuInterface) -> anyhow::Result<DfuASync> {
-        let i = self.device.claim_interface(interface.interface)?;
-        let dfu = DfuNusb::open(self.device.clone(), i, interface.alt)?;
-        Ok(dfu.into_async_dfu())
+    async fn open(&self, interface: &DfuInterface) -> anyhow::Result<DfuNusb> {
+        let i = self.device.claim_interface(interface.interface).await?;
+        Ok(DfuNusb::open(self.device.clone(), i, interface.alt).await?)
     }
 }
 
@@ -203,11 +202,11 @@ struct DfuInterface {
     alt: u8,
 }
 
-fn setup_device(bus: u8, dev: u8) -> anyhow::Result<DfuData> {
-    let Some(info) = crate::utils::nusb_info_from_bus_dev(bus, dev) else {
+async fn setup_device(bus: u8, dev: u8) -> anyhow::Result<DfuData> {
+    let Some(info) = crate::utils::nusb_info_from_bus_dev(bus, dev).await else {
         bail!("Couldn't find device")
     };
-    let device = info.open()?;
+    let device = info.open().await?;
     let mut interfaces = HashMap::new();
 
     for c in device.configurations() {
@@ -234,11 +233,13 @@ fn setup_device(bus: u8, dev: u8) -> anyhow::Result<DfuData> {
                     }
                     if let Some(s_i) = alt.string_index() {
                         let lang = device
-                            .get_string_descriptor_supported_languages(Duration::from_millis(250))?
+                            .get_string_descriptor_supported_languages(Duration::from_millis(250))
+                            .await?
                             .next()
                             .unwrap_or(US_ENGLISH);
-                        let descriptor =
-                            device.get_string_descriptor(s_i, lang, Duration::from_millis(250))?;
+                        let descriptor = device
+                            .get_string_descriptor(s_i, lang, Duration::from_millis(250))
+                            .await?;
                         info!("  descriptor: {}", descriptor);
                         interfaces.insert(
                             descriptor,
@@ -262,7 +263,7 @@ async fn dfu_download(
     length: u32,
     data: Receiver<Bytes>,
 ) -> anyhow::Result<()> {
-    let mut dfu = device.open(interface)?;
+    let dfu = device.open(interface).await?.into_async_dfu();
     let stream = ReceiverStream::new(data);
     let reader = StreamReader::new(stream.map(Ok::<_, std::io::Error>));
     let reader = TokioAsyncReadCompatExt::compat(reader);
@@ -271,14 +272,14 @@ async fn dfu_download(
 }
 
 async fn dfu_reset(device: &DfuData, interface: &DfuInterface) -> anyhow::Result<()> {
-    let dfu = device.open(interface)?;
+    let dfu = device.open(interface).await?.into_async_dfu();
     let _ = dfu.detach().await;
     dfu.usb_reset().await?;
     Ok(())
 }
 
 async fn dfu_task(bus: u8, dev: u8, mut control: mpsc::Receiver<DfuCommand>) {
-    let device = match setup_device(bus, dev) {
+    let device = match setup_device(bus, dev).await {
         Ok(d) => d,
         Err(e) => {
             warn!("Failed to setup device: {}", e);
