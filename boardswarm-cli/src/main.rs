@@ -913,7 +913,15 @@ async fn run_auth_modify(
     Ok(())
 }
 
+/// The version `--version` reports: the crate version, unless the build sets
+/// `BOARDSWARM_VERSION` (e.g. to add the commit or a distribution version).
+const VERSION: &str = match option_env!("BOARDSWARM_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(clap::Parser)]
+#[command(version = VERSION)]
 struct Opts {
     #[clap(short, long)]
     config: Option<PathBuf>,
