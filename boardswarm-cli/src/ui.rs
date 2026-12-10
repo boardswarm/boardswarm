@@ -87,10 +87,11 @@ impl TerminalSizeSetting {
 
 enum Action {
     Quit,
+    SwitchDevice,
 }
 
 /// Keys that act on the UI when they follow ^a
-const KEY_BINDINGS: &[u8] = b"qofrkj0\r\n";
+const KEY_BINDINGS: &[u8] = b"qsofrkj0\r\n";
 
 #[derive(Debug, PartialEq)]
 enum Input {
@@ -220,6 +221,7 @@ impl Session {
                     }
                 }
                 Input::Binding(b'q') => return Some(Action::Quit),
+                Input::Binding(b's') => return Some(Action::SwitchDevice),
                 Input::Binding(b'o') => self.change_mode(&["on"], status_tx),
                 Input::Binding(b'f') => self.change_mode(&["off"], status_tx),
                 Input::Binding(b'r') => self.change_mode(&["off", "on"], status_tx),
@@ -346,10 +348,13 @@ enum PickerAction {
 }
 
 impl DevicePicker {
-    fn new(items: Vec<Item>) -> Self {
+    fn new(items: Vec<Item>, current: Option<u64>) -> Self {
+        let selected = current
+            .and_then(|id| items.iter().position(|item| item.id == id))
+            .unwrap_or(0);
         Self {
             items,
-            list_state: ListState::default().with_selected(Some(0)),
+            list_state: ListState::default().with_selected(Some(selected)),
             error: None,
             waiting: None,
         }
@@ -372,16 +377,19 @@ impl DevicePicker {
         None
     }
 
-    fn render(&mut self, frame: &mut Frame) {
+    /// Render the list; `can_go_back` tells whether q returns to a running
+    /// session rather than quitting
+    fn render(&mut self, frame: &mut Frame, can_go_back: bool) {
+        let title = if can_go_back {
+            " Select a device (↑/↓ or j/k to move, Enter to select, q to go back) "
+        } else {
+            " Select a device (↑/↓ or j/k to move, Enter to select, q to quit) "
+        };
         let [list_area, message_area] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
 
         let list = List::new(self.items.iter().map(|item| item.name.as_str()))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Select a device (↑/↓ or j/k to move, Enter to select, q to quit) "),
-            )
+            .block(Block::default().borders(Borders::ALL).title(title))
             .highlight_style(Style::new().reversed())
             .highlight_symbol("> ");
         frame.render_stateful_widget(list, list_area, &mut self.list_state);
@@ -424,9 +432,13 @@ impl App {
         status_tx: &UnboundedSender<String>,
     ) -> Option<Action> {
         let Some(picker) = &mut self.picker else {
-            return match &mut self.session {
-                Some(session) => session.handle_input(data, status_tx).await,
-                None => Some(Action::Quit),
+            let session = self.session.as_mut()?;
+            return match session.handle_input(data, status_tx).await {
+                Some(Action::SwitchDevice) => {
+                    self.switch_device().await;
+                    None
+                }
+                action => action,
             };
         };
 
@@ -447,7 +459,34 @@ impl App {
         None
     }
 
+    /// Show the device picker over the running session, which keeps running
+    /// until another device is picked
+    async fn switch_device(&mut self) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        match self.boardswarm.list(ItemType::Device).await {
+            Ok(items) if items.is_empty() => {
+                session.status = Some("No devices available on the server".to_string())
+            }
+            Ok(items) => {
+                self.picker = Some(DevicePicker::new(items, Some(session.device.id())));
+            }
+            Err(e) => session.status = Some(format!("Failed to list devices: {e}")),
+        }
+    }
+
     async fn select(&mut self, item: Item) {
+        // Picking the device that is already open goes back to it
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.device.id() == item.id)
+        {
+            self.picker = None;
+            return;
+        }
+
         let found = async {
             let device = DeviceBuilder::from_client(self.boardswarm.clone())
                 .by_id(item.id)
@@ -473,7 +512,8 @@ impl App {
         }
     }
 
-    /// Open a session on the console, leaving the device picker
+    /// Open a session on the console, replacing the running one if any, and
+    /// leave the device picker
     async fn start(&mut self, device: Device, console: DeviceConsole) {
         match Session::new(
             device,
@@ -506,7 +546,7 @@ impl App {
 
     fn render(&mut self, frame: &mut Frame) {
         if let Some(picker) = &mut self.picker {
-            picker.render(frame);
+            picker.render(frame, self.session.is_some());
         } else if let Some(session) = &self.session {
             session.render(frame);
         }
@@ -545,7 +585,7 @@ pub async fn run_ui(
         if items.is_empty() {
             anyhow::bail!("No devices available on the server");
         }
-        Some(DevicePicker::new(items))
+        Some(DevicePicker::new(items, None))
     } else {
         None
     };
