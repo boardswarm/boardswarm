@@ -34,3 +34,4 @@ The UI has the follow keyboard shortcuts:
 * ^a k: Scroll up
 * ^a j: Scroll down
 * ^a 0: Reset scrolling state
+* ^a ^a: Send ^a to the console

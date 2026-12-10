@@ -1,26 +1,30 @@
-use std::task::Poll;
 use std::{num::ParseIntError, str::FromStr};
 
+use boardswarm_client::device::{Device, DeviceConsole};
 use bytes::Bytes;
-use futures::{Stream, StreamExt, pin_mut, ready};
+use futures::{SinkExt, StreamExt, stream::BoxStream};
 use ratatui::{
-    Terminal as TuiTerminal,
-    backend::CrosstermBackend,
+    DefaultTerminal, Frame,
     layout::{Rect, Size},
-    widgets::{Block, Borders},
+    style::{Color, Style},
+    text::Span,
 };
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio_util::sync::ReusableBoxFuture;
-use tracing::warn;
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::mpsc::{UnboundedSender, unbounded_channel},
+};
+use tokio_util::io::ReaderStream;
 
 use crate::ui_term;
 
-struct Terminal {
-    parser: vt100::Parser,
-    tui: TuiTerminal<CrosstermBackend<std::io::Stdout>>,
-    size_setting: TerminalSizeSetting,
-}
+/// Prefix for the UI's own key bindings (^a)
+const ESCAPE: u8 = 0x01;
+
+const DEFAULT_SIZE: Size = Size {
+    width: 80,
+    height: 24,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TerminalSizeSetting {
@@ -67,280 +71,333 @@ impl FromStr for TerminalSizeSetting {
     }
 }
 
-impl Terminal {
+impl TerminalSizeSetting {
+    fn resolve(&self, area: Size) -> Size {
+        match self {
+            TerminalSizeSetting::Fixed(size) => *size,
+            TerminalSizeSetting::Auto => area,
+        }
+    }
+}
+
+enum Action {
+    Quit,
+}
+
+/// Keys that act on the UI when they follow ^a
+const KEY_BINDINGS: &[u8] = b"qofrkj0\r\n";
+
+#[derive(Debug, PartialEq)]
+enum Input {
+    /// Bytes to pass to the console
+    Console(Vec<u8>),
+    /// A key that followed ^a
+    Binding(u8),
+}
+
+/// Splits keyboard input into bytes for the console and the UI's ^a key
+/// bindings. A ^a that isn't followed by a key binding is passed on with the
+/// next key, and ^a ^a passes on a single ^a.
+#[derive(Default)]
+struct InputFilter {
+    saw_escape: bool,
+}
+
+impl InputFilter {
+    fn feed(&mut self, data: &[u8]) -> Vec<Input> {
+        let mut inputs = Vec::new();
+        let mut console = Vec::with_capacity(data.len());
+        for &b in data {
+            if !self.saw_escape {
+                if b == ESCAPE {
+                    self.saw_escape = true;
+                } else {
+                    console.push(b);
+                }
+                continue;
+            }
+
+            self.saw_escape = false;
+            if b == ESCAPE {
+                console.push(ESCAPE);
+            } else if KEY_BINDINGS.contains(&b) {
+                if !console.is_empty() {
+                    inputs.push(Input::Console(std::mem::take(&mut console)));
+                }
+                inputs.push(Input::Binding(b));
+            } else {
+                console.extend([ESCAPE, b]);
+            }
+        }
+        if !console.is_empty() {
+            inputs.push(Input::Console(console));
+        }
+        inputs
+    }
+}
+
+/// A device console shown in the UI
+struct Session {
+    device: Device,
+    parser: vt100::Parser,
+    size_setting: TerminalSizeSetting,
+    /// Console output, None once the console has closed it
+    output: Option<BoxStream<'static, Bytes>>,
+    input_tx: futures::channel::mpsc::Sender<Bytes>,
+    input_filter: InputFilter,
+    /// Message shown at the bottom of the console until the next key press
+    status: Option<String>,
+}
+
+impl Session {
     async fn new(
+        device: Device,
+        mut console: DeviceConsole,
         size_setting: TerminalSizeSetting,
         scrollback_lines: usize,
-        tui: TuiTerminal<CrosstermBackend<std::io::Stdout>>,
-    ) -> Self {
-        let size = match size_setting {
-            TerminalSizeSetting::Fixed(s) => s,
-            TerminalSizeSetting::Auto => match tui.size() {
-                Ok(s) => s,
-                Err(_) => {
-                    warn!("Unable to retrieve terminal size, use default value ('80x24')");
-                    Size {
-                        width: 80,
-                        height: 24,
+        area: Size,
+    ) -> anyhow::Result<Self> {
+        let output = console.stream_output().await?.boxed();
+
+        let (input_tx, input_rx) = futures::channel::mpsc::channel(16);
+        tokio::spawn(async move {
+            let _ = console.stream_input(input_rx).await;
+        });
+
+        let size = size_setting.resolve(area);
+        Ok(Self {
+            device,
+            parser: vt100::Parser::new(size.height, size.width, scrollback_lines),
+            size_setting,
+            output: Some(output),
+            input_tx,
+            input_filter: InputFilter::default(),
+            status: None,
+        })
+    }
+
+    fn resize(&mut self, area: Size) {
+        let size = self.size_setting.resolve(area);
+        self.parser.screen_mut().set_size(size.height, size.width);
+    }
+
+    /// Wait for console output. Returns None once when the console closes and
+    /// never resolves after that.
+    async fn next_output(&mut self) -> Option<Bytes> {
+        let Some(output) = &mut self.output else {
+            return std::future::pending().await;
+        };
+        let data = output.next().await;
+        if data.is_none() {
+            self.output = None;
+        }
+        data
+    }
+
+    fn process_output(&mut self, data: &[u8]) {
+        self.parser.process(data);
+    }
+
+    /// Handle keyboard input. Bytes are passed to the console unchanged,
+    /// except for ^a followed by one of the UI's key bindings.
+    async fn handle_input(
+        &mut self,
+        data: &[u8],
+        status_tx: &UnboundedSender<String>,
+    ) -> Option<Action> {
+        self.status = None;
+
+        for input in self.input_filter.feed(data) {
+            match input {
+                Input::Console(data) => {
+                    if self.input_tx.send(data.into()).await.is_err() {
+                        self.status = Some("Console input closed".to_string());
                     }
                 }
-            },
-        };
-
-        let parser = vt100::Parser::new(size.height, size.width, scrollback_lines);
-        let mut this = Self {
-            parser,
-            tui,
-            size_setting,
-        };
-        this.update().await;
-        this
-    }
-
-    fn scroll_up(&mut self) {
-        let offset = self.parser.screen().scrollback();
-        self.parser.screen_mut().set_scrollback(offset + 1)
-    }
-
-    fn scroll_down(&mut self) {
-        let offset = self.parser.screen().scrollback();
-        if offset > 0 {
-            self.parser.screen_mut().set_scrollback(offset - 1)
+                Input::Binding(b'q') => return Some(Action::Quit),
+                Input::Binding(b'o') => self.change_mode(&["on"], status_tx),
+                Input::Binding(b'f') => self.change_mode(&["off"], status_tx),
+                Input::Binding(b'r') => self.change_mode(&["off", "on"], status_tx),
+                Input::Binding(b'k') => {
+                    let offset = self.parser.screen().scrollback();
+                    self.parser.screen_mut().set_scrollback(offset + 1);
+                }
+                Input::Binding(b'j') => {
+                    let offset = self.parser.screen().scrollback();
+                    self.parser
+                        .screen_mut()
+                        .set_scrollback(offset.saturating_sub(1));
+                }
+                Input::Binding(_) => self.parser.screen_mut().set_scrollback(0),
+            }
         }
+        None
     }
 
-    fn scroll_reset(&mut self) {
-        self.parser.screen_mut().set_scrollback(0)
-    }
-
-    fn process(&mut self, bytes: &[u8]) {
-        self.parser.process(bytes);
-    }
-
-    async fn update(&mut self) {
-        let term_size = match self.size_setting {
-            TerminalSizeSetting::Fixed(s) => s,
-            TerminalSizeSetting::Auto => {
-                // Try to auto resize terminal and parser
-                if self.tui.autoresize().is_ok() {
-                    match self.tui.size() {
-                        Ok(s) => s,
-                        Err(_) => Size {
-                            width: 80,
-                            height: 24,
-                        },
-                    }
-                } else {
-                    // Fallback
-                    Size {
-                        width: 80,
-                        height: 24,
-                    }
+    /// Change the device mode in the background, so console output keeps
+    /// flowing while it happens. Failures are reported through `status_tx`.
+    fn change_mode(&self, modes: &'static [&'static str], status_tx: &UnboundedSender<String>) {
+        let device = self.device.clone();
+        let status_tx = status_tx.clone();
+        tokio::spawn(async move {
+            for mode in modes {
+                if let Err(e) = device.change_mode(*mode).await {
+                    let _ = status_tx.send(format!(
+                        "Failed to change mode to \"{mode}\": {}",
+                        e.message()
+                    ));
+                    break;
                 }
             }
-        };
-        self.parser
-            .screen_mut()
-            .set_size(term_size.height, term_size.width);
+        });
+    }
+
+    fn render(&self, frame: &mut Frame) {
+        let area = frame.area();
+        let size = self.size_setting.resolve(area.as_size());
+        let term_area = Rect::new(
+            0,
+            0,
+            size.width.min(area.width),
+            size.height.min(area.height),
+        );
 
         let screen = self.parser.screen();
-        let term = ui_term::UiTerm::new(screen);
-        self.tui
-            .draw(|f| {
-                let area = f.area();
-                let term_area = Rect::new(
-                    0,
-                    0,
-                    term_size.width.min(area.width),
-                    term_size.height.min(area.height),
-                );
-                f.render_widget(term, term_area);
-                if !screen.hide_cursor() && screen.scrollback() == 0 {
-                    let cursor = screen.cursor_position();
-                    f.set_cursor_position((cursor.1 + term_area.x, cursor.0 + term_area.y));
-                }
-            })
-            .unwrap();
-    }
-}
+        frame.render_widget(ui_term::UiTerm::new(screen), term_area);
+        if !screen.hide_cursor() && screen.scrollback() == 0 {
+            let cursor = screen.cursor_position();
+            frame.set_cursor_position((cursor.1 + term_area.x, cursor.0 + term_area.y));
+        }
 
-async fn process_input<R>(mut input: R) -> (Bytes, R)
-where
-    R: AsyncRead + Unpin,
-{
-    let mut buffer = [0; 4096];
-    let read = input.read(&mut buffer).await.unwrap();
-    (Bytes::copy_from_slice(&buffer[0..read]), input)
-}
-
-#[derive(Debug, Clone)]
-enum Input {
-    PowerOn,
-    PowerOff,
-    PowerReset,
-    Up,
-    Down,
-    ScrollReset,
-    Bytes(Bytes),
-}
-
-struct InputStream<R> {
-    saw_escape: bool,
-    future: tokio_util::sync::ReusableBoxFuture<'static, (Bytes, R)>,
-}
-
-impl<R> InputStream<R>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    fn new(rx: R) -> Self {
-        let future = ReusableBoxFuture::new(process_input(rx));
-        Self {
-            saw_escape: false,
-            future,
+        let status = match (&self.status, &self.output) {
+            (Some(status), _) => Some(status.as_str()),
+            (None, None) => Some("Console closed"),
+            (None, Some(_)) => None,
+        };
+        if let Some(status) = status {
+            let line = Rect::new(
+                term_area.x,
+                term_area.bottom().saturating_sub(1),
+                term_area.width,
+                1,
+            );
+            frame.render_widget(
+                Span::styled(
+                    format!(" {status} "),
+                    Style::reset().bg(Color::LightRed).fg(Color::Black),
+                ),
+                line,
+            );
         }
     }
-
-    fn check_input(&mut self, input: Bytes) -> Option<Input> {
-        for i in &input {
-            match i {
-                0x1 => self.saw_escape = true, /* ^a */
-                b'q' if self.saw_escape => return None,
-                b'o' if self.saw_escape => return Some(Input::PowerOn),
-                b'f' if self.saw_escape => return Some(Input::PowerOff),
-                b'r' if self.saw_escape => return Some(Input::PowerReset),
-                b'k' if self.saw_escape => return Some(Input::Up),
-                b'j' if self.saw_escape => return Some(Input::Down),
-                // FIXME enter doesn't work
-                b'\n' if self.saw_escape => return Some(Input::ScrollReset),
-                b'0' if self.saw_escape => return Some(Input::ScrollReset),
-                _ => self.saw_escape = false,
-            }
-        }
-        Some(Input::Bytes(input))
-    }
 }
 
-impl<R> Stream for InputStream<R>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    type Item = Input;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        let (data, rx) = ready!(self.future.poll(cx));
-        self.future.set(process_input(rx));
-
-        Poll::Ready(self.check_input(data))
-    }
+fn terminal_area(tui: &DefaultTerminal) -> Size {
+    tui.size().unwrap_or(DEFAULT_SIZE)
 }
 
 pub async fn run_ui(
-    device: boardswarm_client::device::Device,
-    mut console: boardswarm_client::device::DeviceConsole,
+    device: Device,
+    console: DeviceConsole,
     terminal_size_setting: TerminalSizeSetting,
     scrollback_lines: usize,
 ) -> anyhow::Result<()> {
-    let mut terminal = ratatui::init();
-
-    terminal.draw(|f| {
-        let area = f.area();
-        let block = Block::default().title("Block").borders(Borders::ALL);
-        f.render_widget(block, area);
-    })?;
-
-    let stdin = tokio::io::stdin();
-    let stdin_termios = nix::sys::termios::tcgetattr(&stdin).unwrap();
-
-    let mut stdin_termios_mod = stdin_termios.clone();
-    nix::sys::termios::cfmakeraw(&mut stdin_termios_mod);
-    nix::sys::termios::tcsetattr(
-        &stdin,
-        nix::sys::termios::SetArg::TCSANOW,
-        &stdin_termios_mod,
+    let mut tui = ratatui::init();
+    let result = run(
+        &mut tui,
+        device,
+        console,
+        terminal_size_setting,
+        scrollback_lines,
     )
-    .unwrap();
+    .await;
+    ratatui::restore();
+    result
+}
 
-    let mut terminal = Terminal::new(terminal_size_setting, scrollback_lines, terminal).await;
+async fn run(
+    tui: &mut DefaultTerminal,
+    device: Device,
+    console: DeviceConsole,
+    terminal_size_setting: TerminalSizeSetting,
+    scrollback_lines: usize,
+) -> anyhow::Result<()> {
+    let mut input = ReaderStream::new(tokio::io::stdin());
+    let mut resized = signal(SignalKind::window_change())?;
+    let (status_tx, mut status_rx) = unbounded_channel();
 
-    let mut output_console = console.clone();
-    let output = output_console.stream_output().await?;
+    let mut session = Session::new(
+        device,
+        console,
+        terminal_size_setting,
+        scrollback_lines,
+        terminal_area(tui),
+    )
+    .await?;
 
-    let (input_tx, input_rx) = tokio::sync::mpsc::channel(16);
-    let _writer = tokio::spawn(async move {
-        pin_mut!(output);
-        pin_mut!(input_rx);
-        loop {
-            tokio::select! {
-                data = output.next() => {
-                    if let Some(data) = &data {
-                        terminal.process(data);
-                    } else {
-                        break
-                    }
-                }
-                Some(input) = input_rx.recv() => {
-                    match input {
-                        Input::Up => { terminal.scroll_up(); },
-                        Input::Down => { terminal.scroll_down(); },
-                        Input::ScrollReset => { terminal.scroll_reset(); },
-                        _ => (),
-                    }
+    loop {
+        session.resize(terminal_area(tui));
+        tui.draw(|f| session.render(f))?;
+
+        tokio::select! {
+            data = input.next() => {
+                let Some(data) = data.transpose()? else {
+                    break;
+                };
+                if let Some(Action::Quit) = session.handle_input(&data, &status_tx).await {
+                    break;
                 }
             }
-            terminal.update().await;
-        }
-    });
-
-    let reader = tokio::spawn(async move {
-        let input = InputStream::new(stdin);
-        console
-            .stream_input(input.filter_map(move |i| {
-                let device = device.clone();
-                let input_tx = input_tx.clone();
-                async move {
-                    match i {
-                        Input::PowerOn => {
-                            device.change_mode("on").await.unwrap();
-                            None
-                        }
-                        Input::PowerOff => {
-                            device.change_mode("off").await.unwrap();
-                            None
-                        }
-                        Input::PowerReset => {
-                            device.change_mode("off").await.unwrap();
-                            device.change_mode("on").await.unwrap();
-                            None
-                        }
-                        Input::Up | Input::Down | Input::ScrollReset => {
-                            input_tx.send(i).await.unwrap();
-                            None
-                        }
-                        Input::Bytes(data) => Some(data),
-                    }
+            data = session.next_output() => {
+                if let Some(data) = data {
+                    session.process_output(&data);
                 }
-            }))
-            .await
-    });
-
-    let r = reader.await;
-
-    ratatui::restore();
-    match r {
-        Ok(_) => Ok(()),
-        //Ok(Ok(_)) => Ok(()),
-        //Ok(Err(e)) => Err(e.into()),
-        Err(e) => Err(e.into()),
+            }
+            Some(status) = status_rx.recv() => session.status = Some(status),
+            _ = resized.recv() => {}
+        }
     }
+
+    Ok(())
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn input_filter() {
+        use Input::*;
+
+        let mut filter = InputFilter::default();
+        assert_eq!(filter.feed(b"ls\r"), vec![Console(b"ls\r".to_vec())]);
+
+        // Escape sequences and other control characters pass through
+        assert_eq!(
+            filter.feed(b"\x1b\x1b[A\x1bb\x03\x1c"),
+            vec![Console(b"\x1b\x1b[A\x1bb\x03\x1c".to_vec())]
+        );
+
+        // Key bindings are split out in order
+        assert_eq!(
+            filter.feed(b"ab\x01kcd\x01q"),
+            vec![
+                Console(b"ab".to_vec()),
+                Binding(b'k'),
+                Console(b"cd".to_vec()),
+                Binding(b'q')
+            ]
+        );
+
+        // ^a and its key can arrive in separate reads
+        assert_eq!(filter.feed(b"\x01"), vec![]);
+        assert_eq!(filter.feed(b"o"), vec![Binding(b'o')]);
+
+        // ^a without a key binding reaches the console
+        assert_eq!(filter.feed(b"\x01"), vec![]);
+        assert_eq!(filter.feed(b"e"), vec![Console(b"\x01e".to_vec())]);
+        assert_eq!(filter.feed(b"\x01\x01q"), vec![Console(b"\x01q".to_vec())]);
+    }
 
     #[test]
     fn terminal_size_setting() {
