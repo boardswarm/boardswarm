@@ -1,13 +1,18 @@
 use std::{num::ParseIntError, str::FromStr};
 
-use boardswarm_client::device::{Device, DeviceConsole};
+use boardswarm_client::{
+    client::Boardswarm,
+    device::{Device, DeviceBuilder, DeviceConsole},
+};
+use boardswarm_protocol::{Item, ItemType};
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt, stream::BoxStream};
 use ratatui::{
     DefaultTerminal, Frame,
-    layout::{Rect, Size},
+    layout::{Constraint, Layout, Rect, Size},
     style::{Color, Style},
     text::Span,
+    widgets::{Block, Borders, List, ListState, Paragraph},
 };
 use thiserror::Error;
 use tokio::{
@@ -16,7 +21,7 @@ use tokio::{
 };
 use tokio_util::io::ReaderStream;
 
-use crate::ui_term;
+use crate::{DeviceConsoleArgs, ui_term};
 
 /// Prefix for the UI's own key bindings (^a)
 const ESCAPE: u8 = 0x01;
@@ -292,68 +297,322 @@ impl Session {
     }
 }
 
+/// Keys the device picker reacts to
+enum PickerKey {
+    Up,
+    Down,
+    Enter,
+    Back,
+}
+
+fn picker_keys(mut data: &[u8]) -> Vec<PickerKey> {
+    let mut keys = Vec::new();
+    while !data.is_empty() {
+        let (key, len) = match data {
+            [0x1b, b'[' | b'O', b'A', ..] => (Some(PickerKey::Up), 3),
+            [0x1b, b'[' | b'O', b'B', ..] => (Some(PickerKey::Down), 3),
+            // Some other escape sequence, ignore the rest of the input
+            [0x1b, _, ..] => break,
+            [0x1b] | [b'q', ..] => (Some(PickerKey::Back), 1),
+            [b'k', ..] => (Some(PickerKey::Up), 1),
+            [b'j', ..] => (Some(PickerKey::Down), 1),
+            [b'\r' | b'\n', ..] => (Some(PickerKey::Enter), 1),
+            _ => (None, 1),
+        };
+        keys.extend(key);
+        data = &data[len..];
+    }
+    keys
+}
+
+/// A picked device whose console isn't available yet
+struct Waiting {
+    name: String,
+    device: Device,
+    console: DeviceConsole,
+}
+
+/// List of devices to pick one from
+struct DevicePicker {
+    items: Vec<Item>,
+    list_state: ListState,
+    error: Option<String>,
+    waiting: Option<Waiting>,
+}
+
+enum PickerAction {
+    Select(usize),
+    Back,
+}
+
+impl DevicePicker {
+    fn new(items: Vec<Item>) -> Self {
+        Self {
+            items,
+            list_state: ListState::default().with_selected(Some(0)),
+            error: None,
+            waiting: None,
+        }
+    }
+
+    fn handle_input(&mut self, data: &[u8]) -> Option<PickerAction> {
+        for key in picker_keys(data) {
+            self.error = None;
+            let selected = self.list_state.selected().unwrap_or(0);
+            match key {
+                PickerKey::Back => return Some(PickerAction::Back),
+                _ if self.waiting.is_some() => {}
+                PickerKey::Up => self.list_state.select(Some(selected.saturating_sub(1))),
+                PickerKey::Down => self
+                    .list_state
+                    .select(Some((selected + 1).min(self.items.len() - 1))),
+                PickerKey::Enter => return Some(PickerAction::Select(selected)),
+            }
+        }
+        None
+    }
+
+    fn render(&mut self, frame: &mut Frame) {
+        let [list_area, message_area] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
+
+        let list = List::new(self.items.iter().map(|item| item.name.as_str()))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Select a device (↑/↓ or j/k to move, Enter to select, q to quit) "),
+            )
+            .highlight_style(Style::new().reversed())
+            .highlight_symbol("> ");
+        frame.render_stateful_widget(list, list_area, &mut self.list_state);
+
+        if let Some(waiting) = &self.waiting {
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "Waiting for the console of {}... (q to cancel)",
+                    waiting.name
+                )),
+                message_area,
+            );
+        } else if let Some(error) = &self.error {
+            frame.render_widget(
+                Span::styled(
+                    format!(" {error} "),
+                    Style::reset().bg(Color::LightRed).fg(Color::Black),
+                ),
+                message_area,
+            );
+        }
+    }
+}
+
+struct App {
+    boardswarm: Boardswarm,
+    console_args: DeviceConsoleArgs,
+    size_setting: TerminalSizeSetting,
+    scrollback_lines: usize,
+    area: Size,
+    session: Option<Box<Session>>,
+    /// Shown instead of the session while picking a device
+    picker: Option<DevicePicker>,
+}
+
+impl App {
+    async fn handle_input(
+        &mut self,
+        data: &[u8],
+        status_tx: &UnboundedSender<String>,
+    ) -> Option<Action> {
+        let Some(picker) = &mut self.picker else {
+            return match &mut self.session {
+                Some(session) => session.handle_input(data, status_tx).await,
+                None => Some(Action::Quit),
+            };
+        };
+
+        match picker.handle_input(data)? {
+            PickerAction::Select(index) => {
+                let item = picker.items[index].clone();
+                self.select(item).await;
+            }
+            PickerAction::Back => {
+                if picker.waiting.take().is_none() {
+                    self.picker = None;
+                    if self.session.is_none() {
+                        return Some(Action::Quit);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    async fn select(&mut self, item: Item) {
+        let found = async {
+            let device = DeviceBuilder::from_client(self.boardswarm.clone())
+                .by_id(item.id)
+                .await?;
+            let console = self.console_args.find(&device)?;
+            anyhow::Ok((device, console))
+        }
+        .await;
+
+        match found {
+            Ok((device, console)) if console.available() => self.start(device, console).await,
+            Ok((device, console)) if self.console_args.wait => {
+                if let Some(picker) = &mut self.picker {
+                    picker.waiting = Some(Waiting {
+                        name: item.name,
+                        device,
+                        console,
+                    });
+                }
+            }
+            Ok(_) => self.show_error(format!("Console of {} not available", item.name)),
+            Err(e) => self.show_error(format!("{e:#}")),
+        }
+    }
+
+    /// Open a session on the console, leaving the device picker
+    async fn start(&mut self, device: Device, console: DeviceConsole) {
+        match Session::new(
+            device,
+            console,
+            self.size_setting.clone(),
+            self.scrollback_lines,
+            self.area,
+        )
+        .await
+        {
+            Ok(session) => {
+                self.session = Some(Box::new(session));
+                self.picker = None;
+            }
+            Err(e) => self.show_error(format!("{e:#}")),
+        }
+    }
+
+    async fn console_available(&mut self) {
+        if let Some(waiting) = self.picker.as_mut().and_then(|p| p.waiting.take()) {
+            self.start(waiting.device, waiting.console).await;
+        }
+    }
+
+    fn show_error(&mut self, error: String) {
+        if let Some(picker) = &mut self.picker {
+            picker.error = Some(error);
+        }
+    }
+
+    fn render(&mut self, frame: &mut Frame) {
+        if let Some(picker) = &mut self.picker {
+            picker.render(frame);
+        } else if let Some(session) = &self.session {
+            session.render(frame);
+        }
+    }
+}
+
+async fn session_output(session: &mut Option<Box<Session>>) -> Option<Bytes> {
+    match session {
+        Some(session) => session.next_output().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn console_available(picker: &Option<DevicePicker>) {
+    match picker.as_ref().and_then(|p| p.waiting.as_ref()) {
+        Some(waiting) => waiting.console.wait_available().await,
+        None => std::future::pending().await,
+    }
+}
+
 fn terminal_area(tui: &DefaultTerminal) -> Size {
     tui.size().unwrap_or(DEFAULT_SIZE)
 }
 
+/// Run the UI on the given device and console, or let the user pick a device
+/// first if none is given
 pub async fn run_ui(
-    device: Device,
-    console: DeviceConsole,
+    mut boardswarm: Boardswarm,
+    target: Option<(Device, DeviceConsole)>,
+    console_args: DeviceConsoleArgs,
     terminal_size_setting: TerminalSizeSetting,
     scrollback_lines: usize,
 ) -> anyhow::Result<()> {
+    let picker = if target.is_none() {
+        let items = boardswarm.list(ItemType::Device).await?;
+        if items.is_empty() {
+            anyhow::bail!("No devices available on the server");
+        }
+        Some(DevicePicker::new(items))
+    } else {
+        None
+    };
+
     let mut tui = ratatui::init();
-    let result = run(
-        &mut tui,
-        device,
-        console,
-        terminal_size_setting,
+    let mut app = App {
+        boardswarm,
+        console_args,
+        size_setting: terminal_size_setting,
         scrollback_lines,
-    )
-    .await;
+        area: terminal_area(&tui),
+        session: None,
+        picker,
+    };
+    let result = run(&mut tui, &mut app, target).await;
     ratatui::restore();
     result
 }
 
 async fn run(
     tui: &mut DefaultTerminal,
-    device: Device,
-    console: DeviceConsole,
-    terminal_size_setting: TerminalSizeSetting,
-    scrollback_lines: usize,
+    app: &mut App,
+    target: Option<(Device, DeviceConsole)>,
 ) -> anyhow::Result<()> {
     let mut input = ReaderStream::new(tokio::io::stdin());
     let mut resized = signal(SignalKind::window_change())?;
     let (status_tx, mut status_rx) = unbounded_channel();
 
-    let mut session = Session::new(
-        device,
-        console,
-        terminal_size_setting,
-        scrollback_lines,
-        terminal_area(tui),
-    )
-    .await?;
+    if let Some((device, console)) = target {
+        let session = Session::new(
+            device,
+            console,
+            app.size_setting.clone(),
+            app.scrollback_lines,
+            app.area,
+        )
+        .await?;
+        app.session = Some(Box::new(session));
+    }
 
     loop {
-        session.resize(terminal_area(tui));
-        tui.draw(|f| session.render(f))?;
+        app.area = terminal_area(tui);
+        if let Some(session) = &mut app.session {
+            session.resize(app.area);
+        }
+        tui.draw(|f| app.render(f))?;
 
         tokio::select! {
             data = input.next() => {
                 let Some(data) = data.transpose()? else {
                     break;
                 };
-                if let Some(Action::Quit) = session.handle_input(&data, &status_tx).await {
+                if let Some(Action::Quit) = app.handle_input(&data, &status_tx).await {
                     break;
                 }
             }
-            data = session.next_output() => {
-                if let Some(data) = data {
+            data = session_output(&mut app.session) => {
+                if let (Some(data), Some(session)) = (data, &mut app.session) {
                     session.process_output(&data);
                 }
             }
-            Some(status) = status_rx.recv() => session.status = Some(status),
+            _ = console_available(&app.picker) => app.console_available().await,
+            Some(status) = status_rx.recv() => {
+                if let Some(session) = &mut app.session {
+                    session.status = Some(status);
+                }
+            }
             _ = resized.recv() => {}
         }
     }
@@ -397,6 +656,34 @@ mod test {
         assert_eq!(filter.feed(b"\x01"), vec![]);
         assert_eq!(filter.feed(b"e"), vec![Console(b"\x01e".to_vec())]);
         assert_eq!(filter.feed(b"\x01\x01q"), vec![Console(b"\x01q".to_vec())]);
+    }
+
+    #[test]
+    fn picker_keys() {
+        use PickerKey::*;
+
+        let keys = |data: &[u8]| -> Vec<&'static str> {
+            super::picker_keys(data)
+                .into_iter()
+                .map(|key| match key {
+                    Up => "up",
+                    Down => "down",
+                    Enter => "enter",
+                    Back => "back",
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            keys(b"\x1b[B\x1bOBj\x1b[Ak"),
+            ["down", "down", "down", "up", "up"]
+        );
+        assert_eq!(keys(b"\r"), ["enter"]);
+        assert_eq!(keys(b"q"), ["back"]);
+        // A lone Esc goes back, unlike the start of an escape sequence
+        assert_eq!(keys(b"\x1b"), ["back"]);
+        assert_eq!(keys(b"j\x1b[5~j"), ["down"]);
+        assert_eq!(keys(b"x"), Vec::<&str>::new());
     }
 
     #[test]
