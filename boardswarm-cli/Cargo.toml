@@ -31,7 +31,7 @@ http.workspace = true
 serde = { workspace = true }
 http-serde = "2.1"
 serde_yaml = "0.9.25"
-dirs = "6.0.0"
+dirs = "7.0.0"
 async-trait = "0.1.88"
 url = { version = "2.5.9", features = ["serde"] }
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
