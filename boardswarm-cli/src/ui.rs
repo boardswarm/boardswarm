@@ -17,7 +17,7 @@ use ratatui::{
 use thiserror::Error;
 use tokio::{
     signal::unix::{SignalKind, signal},
-    sync::mpsc::{UnboundedSender, unbounded_channel},
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
 use tokio_util::io::ReaderStream;
 
@@ -151,6 +151,8 @@ struct Session {
     output: Option<BoxStream<'static, Bytes>>,
     input_tx: futures::channel::mpsc::Sender<Bytes>,
     input_filter: InputFilter,
+    /// Mode changes, made one after the other in the background
+    mode_tx: UnboundedSender<&'static [&'static str]>,
     /// Message shown at the bottom of the console until the next key press
     status: Option<String>,
 }
@@ -162,12 +164,33 @@ impl Session {
         size_setting: TerminalSizeSetting,
         scrollback_lines: usize,
         area: Size,
+        status_tx: UnboundedSender<String>,
     ) -> anyhow::Result<Self> {
         let output = console.stream_output().await?.boxed();
 
         let (input_tx, input_rx) = futures::channel::mpsc::channel(16);
         tokio::spawn(async move {
             let _ = console.stream_input(input_rx).await;
+        });
+
+        // Change modes in the background, so console output keeps flowing
+        // while it happens, but one request at a time so they take effect in
+        // the order the keys were pressed. Failures are reported through
+        // `status_tx`.
+        let (mode_tx, mut mode_rx) = unbounded_channel::<&'static [&'static str]>();
+        let mode_device = device.clone();
+        tokio::spawn(async move {
+            while let Some(modes) = mode_rx.recv().await {
+                for mode in modes {
+                    if let Err(e) = mode_device.change_mode(*mode).await {
+                        let _ = status_tx.send(format!(
+                            "Failed to change mode to \"{mode}\": {}",
+                            e.message()
+                        ));
+                        break;
+                    }
+                }
+            }
         });
 
         let size = size_setting.resolve(area);
@@ -178,6 +201,7 @@ impl Session {
             output: Some(output),
             input_tx,
             input_filter: InputFilter::default(),
+            mode_tx,
             status: None,
         })
     }
@@ -206,11 +230,7 @@ impl Session {
 
     /// Handle keyboard input. Bytes are passed to the console unchanged,
     /// except for ^a followed by one of the UI's key bindings.
-    async fn handle_input(
-        &mut self,
-        data: &[u8],
-        status_tx: &UnboundedSender<String>,
-    ) -> Option<Action> {
+    async fn handle_input(&mut self, data: &[u8]) -> Option<Action> {
         self.status = None;
 
         for input in self.input_filter.feed(data) {
@@ -222,9 +242,9 @@ impl Session {
                 }
                 Input::Binding(b'q') => return Some(Action::Quit),
                 Input::Binding(b's') => return Some(Action::SwitchDevice),
-                Input::Binding(b'o') => self.change_mode(&["on"], status_tx),
-                Input::Binding(b'f') => self.change_mode(&["off"], status_tx),
-                Input::Binding(b'r') => self.change_mode(&["off", "on"], status_tx),
+                Input::Binding(b'o') => self.change_mode(&["on"]),
+                Input::Binding(b'f') => self.change_mode(&["off"]),
+                Input::Binding(b'r') => self.change_mode(&["off", "on"]),
                 Input::Binding(b'k') => {
                     let offset = self.parser.screen().scrollback();
                     self.parser.screen_mut().set_scrollback(offset + 1);
@@ -241,22 +261,8 @@ impl Session {
         None
     }
 
-    /// Change the device mode in the background, so console output keeps
-    /// flowing while it happens. Failures are reported through `status_tx`.
-    fn change_mode(&self, modes: &'static [&'static str], status_tx: &UnboundedSender<String>) {
-        let device = self.device.clone();
-        let status_tx = status_tx.clone();
-        tokio::spawn(async move {
-            for mode in modes {
-                if let Err(e) = device.change_mode(*mode).await {
-                    let _ = status_tx.send(format!(
-                        "Failed to change mode to \"{mode}\": {}",
-                        e.message()
-                    ));
-                    break;
-                }
-            }
-        });
+    fn change_mode(&self, modes: &'static [&'static str]) {
+        let _ = self.mode_tx.send(modes);
     }
 
     fn render(&self, frame: &mut Frame) {
@@ -420,20 +426,18 @@ struct App {
     size_setting: TerminalSizeSetting,
     scrollback_lines: usize,
     area: Size,
+    /// Errors from sessions' background work, shown in the session
+    status_tx: UnboundedSender<String>,
     session: Option<Box<Session>>,
     /// Shown instead of the session while picking a device
     picker: Option<DevicePicker>,
 }
 
 impl App {
-    async fn handle_input(
-        &mut self,
-        data: &[u8],
-        status_tx: &UnboundedSender<String>,
-    ) -> Option<Action> {
+    async fn handle_input(&mut self, data: &[u8]) -> Option<Action> {
         let Some(picker) = &mut self.picker else {
             let session = self.session.as_mut()?;
-            return match session.handle_input(data, status_tx).await {
+            return match session.handle_input(data).await {
                 Some(Action::SwitchDevice) => {
                     self.switch_device().await;
                     None
@@ -521,6 +525,7 @@ impl App {
             self.size_setting.clone(),
             self.scrollback_lines,
             self.area,
+            self.status_tx.clone(),
         )
         .await
         {
@@ -590,6 +595,7 @@ pub async fn run_ui(
         None
     };
 
+    let (status_tx, status_rx) = unbounded_channel();
     let mut tui = ratatui::init();
     let mut app = App {
         boardswarm,
@@ -597,10 +603,11 @@ pub async fn run_ui(
         size_setting: terminal_size_setting,
         scrollback_lines,
         area: terminal_area(&tui),
+        status_tx,
         session: None,
         picker,
     };
-    let result = run(&mut tui, &mut app, target).await;
+    let result = run(&mut tui, &mut app, target, status_rx).await;
     ratatui::restore();
     result
 }
@@ -609,10 +616,10 @@ async fn run(
     tui: &mut DefaultTerminal,
     app: &mut App,
     target: Option<(Device, DeviceConsole)>,
+    mut status_rx: UnboundedReceiver<String>,
 ) -> anyhow::Result<()> {
     let mut input = ReaderStream::new(tokio::io::stdin());
     let mut resized = signal(SignalKind::window_change())?;
-    let (status_tx, mut status_rx) = unbounded_channel();
 
     if let Some((device, console)) = target {
         let session = Session::new(
@@ -621,6 +628,7 @@ async fn run(
             app.size_setting.clone(),
             app.scrollback_lines,
             app.area,
+            app.status_tx.clone(),
         )
         .await?;
         app.session = Some(Box::new(session));
@@ -638,7 +646,7 @@ async fn run(
                 let Some(data) = data.transpose()? else {
                     break;
                 };
-                if let Some(Action::Quit) = app.handle_input(&data, &status_tx).await {
+                if let Some(Action::Quit) = app.handle_input(&data).await {
                     break;
                 }
             }
