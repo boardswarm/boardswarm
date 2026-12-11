@@ -316,24 +316,33 @@ enum PickerKey {
     Back,
 }
 
-fn picker_keys(mut data: &[u8]) -> Vec<PickerKey> {
+/// Parse the keys in `data`. Returns the keys and the number of bytes used;
+/// the bytes left over are the start of an escape sequence, which may be
+/// completed by the next read.
+fn picker_keys(data: &[u8]) -> (Vec<PickerKey>, usize) {
     let mut keys = Vec::new();
-    while !data.is_empty() {
-        let (key, len) = match data {
+    let mut used = 0;
+    while used < data.len() {
+        let (key, len) = match &data[used..] {
             [0x1b, b'[' | b'O', b'A', ..] => (Some(PickerKey::Up), 3),
             [0x1b, b'[' | b'O', b'B', ..] => (Some(PickerKey::Down), 3),
+            // Incomplete escape sequence, wait for the rest of it
+            [0x1b] | [0x1b, b'[' | b'O'] => break,
             // Some other escape sequence, ignore the rest of the input
-            [0x1b, _, ..] => break,
-            [0x1b] | [b'q', ..] => (Some(PickerKey::Back), 1),
+            [0x1b, b'[' | b'O', ..] => return (keys, data.len()),
+            // Esc on its own; it isn't a key binding as it can't be told
+            // apart from the start of a sequence without waiting
+            [0x1b, ..] => (None, 1),
+            [b'q', ..] => (Some(PickerKey::Back), 1),
             [b'k', ..] => (Some(PickerKey::Up), 1),
             [b'j', ..] => (Some(PickerKey::Down), 1),
             [b'\r' | b'\n', ..] => (Some(PickerKey::Enter), 1),
             _ => (None, 1),
         };
         keys.extend(key);
-        data = &data[len..];
+        used += len;
     }
-    keys
+    (keys, used)
 }
 
 /// A picked device whose console isn't available yet
@@ -349,6 +358,8 @@ struct DevicePicker {
     list_state: ListState,
     error: Option<String>,
     waiting: Option<Waiting>,
+    /// Start of an escape sequence split across keyboard reads
+    pending: Vec<u8>,
 }
 
 enum PickerAction {
@@ -366,11 +377,15 @@ impl DevicePicker {
             list_state: ListState::default().with_selected(Some(selected)),
             error: None,
             waiting: None,
+            pending: Vec::new(),
         }
     }
 
     fn handle_input(&mut self, data: &[u8]) -> Option<PickerAction> {
-        for key in picker_keys(data) {
+        self.pending.extend_from_slice(data);
+        let (keys, used) = picker_keys(&self.pending);
+        self.pending.drain(..used);
+        for key in keys {
             self.error = None;
             let selected = self.list_state.selected().unwrap_or(0);
             match key {
@@ -715,6 +730,7 @@ mod test {
 
         let keys = |data: &[u8]| -> Vec<&'static str> {
             super::picker_keys(data)
+                .0
                 .into_iter()
                 .map(|key| match key {
                     Up => "up",
@@ -731,9 +747,27 @@ mod test {
         );
         assert_eq!(keys(b"\r"), ["enter"]);
         assert_eq!(keys(b"q"), ["back"]);
-        // A lone Esc goes back, unlike the start of an escape sequence
-        assert_eq!(keys(b"\x1b"), ["back"]);
         assert_eq!(keys(b"j\x1b[5~j"), ["down"]);
+        // Esc followed by another key is ignored
+        assert_eq!(keys(b"\x1bj\x1b\x1b[A"), ["down", "up"]);
+
+        // An escape sequence can be split across reads
+        assert_eq!(super::picker_keys(b"j\x1b").1, 1);
+        assert_eq!(super::picker_keys(b"j\x1b[").1, 1);
+        let mut picker = DevicePicker::new(
+            (0..3)
+                .map(|id| Item {
+                    id,
+                    name: id.to_string(),
+                    instance: None,
+                })
+                .collect(),
+            None,
+        );
+        for data in [&b"\x1b"[..], b"[", b"B", b"\x1b", b"[B"] {
+            assert!(picker.handle_input(data).is_none());
+        }
+        assert_eq!(picker.list_state.selected(), Some(2));
         assert_eq!(keys(b"x"), Vec::<&str>::new());
     }
 
