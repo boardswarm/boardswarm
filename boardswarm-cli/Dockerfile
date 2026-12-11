@@ -12,6 +12,8 @@ WORKDIR /usr/src/boardswarm
 
 COPY . .
 
+# Optional; the crate version is used when unset or empty
+ARG BOARDSWARM_VERSION
 RUN cargo build \
       --release \
       --bin boardswarm-cli

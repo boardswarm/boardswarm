@@ -1068,7 +1068,15 @@ async fn setup_auth_layer(
     Ok(resource.build().await?)
 }
 
+/// The version `--version` reports: the crate version, unless the build sets
+/// `BOARDSWARM_VERSION` (e.g. to add the commit or a distribution version).
+const VERSION: &str = match option_env!("BOARDSWARM_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Debug, clap::Parser)]
+#[command(version = VERSION)]
 struct Opts {
     #[clap(short, long)]
     #[arg(value_parser = parse_listen_address)]

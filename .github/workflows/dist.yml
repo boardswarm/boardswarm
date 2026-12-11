@@ -29,7 +29,19 @@ jobs:
     env:
       OUTDIR: boardswarm-${{matrix.architecture.debian}}
     steps:
+      # Without git, checkout downloads a tarball with no history to describe
+      - run: |
+          apt update
+          apt install -y git
       - uses: actions/checkout@v7
+        with:
+          # Required for accurate `git describe --tags`
+          fetch-depth: 0
+      - name: Resolve version
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          VERSION=$(git describe --tags --always --dirty=-dirty --exclude latest)
+          echo "BOARDSWARM_VERSION=${VERSION}" >> "$GITHUB_ENV"
       - run: cat ${GITHUB_ENV}
       - run: |
           dpkg --add-architecture ${{matrix.architecture.debian}}
