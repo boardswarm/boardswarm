@@ -499,11 +499,12 @@ impl App {
     }
 
     async fn select(&mut self, item: Item) {
-        // Picking the device that is already open goes back to it
+        // Picking the device that is already open goes back to it, unless its
+        // console has closed, in which case it is opened again
         if self
             .session
             .as_ref()
-            .is_some_and(|session| session.device.id() == item.id)
+            .is_some_and(|session| session.device.id() == item.id && session.output.is_some())
         {
             self.picker = None;
             return;
