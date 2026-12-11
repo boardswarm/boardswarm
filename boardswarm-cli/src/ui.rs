@@ -6,7 +6,7 @@ use boardswarm_client::{
 };
 use boardswarm_protocol::{Item, ItemType};
 use bytes::Bytes;
-use futures::{StreamExt, stream::BoxStream};
+use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout, Rect, Size},
@@ -142,6 +142,23 @@ impl InputFilter {
     }
 }
 
+/// A console whose output stream is open
+struct OpenConsole {
+    device: Device,
+    console: DeviceConsole,
+    output: BoxStream<'static, Bytes>,
+}
+
+/// Open the output stream of a device's console
+async fn open_console(device: Device, mut console: DeviceConsole) -> anyhow::Result<OpenConsole> {
+    let output = console.stream_output().await?.boxed();
+    Ok(OpenConsole {
+        device,
+        console,
+        output,
+    })
+}
+
 /// A device console shown in the UI
 struct Session {
     device: Device,
@@ -161,15 +178,18 @@ struct Session {
 }
 
 impl Session {
-    async fn new(
-        device: Device,
-        mut console: DeviceConsole,
+    fn new(
+        open: OpenConsole,
         size_setting: TerminalSizeSetting,
         scrollback_lines: usize,
         area: Size,
         status_tx: UnboundedSender<String>,
-    ) -> anyhow::Result<Self> {
-        let output = console.stream_output().await?.boxed();
+    ) -> Self {
+        let OpenConsole {
+            device,
+            mut console,
+            output,
+        } = open;
 
         let (input_tx, input_rx) = futures::channel::mpsc::unbounded();
         tokio::spawn(async move {
@@ -197,7 +217,7 @@ impl Session {
         });
 
         let size = size_setting.resolve(area);
-        Ok(Self {
+        Self {
             device,
             parser: vt100::Parser::new(size.height, size.width, scrollback_lines),
             size_setting,
@@ -206,7 +226,7 @@ impl Session {
             input_filter: InputFilter::default(),
             mode_tx,
             status: None,
-        })
+        }
     }
 
     fn resize(&mut self, area: Size) {
@@ -233,7 +253,7 @@ impl Session {
 
     /// Handle keyboard input. Bytes are passed to the console unchanged,
     /// except for ^a followed by one of the UI's key bindings.
-    async fn handle_input(&mut self, data: &[u8]) -> Option<Action> {
+    fn handle_input(&mut self, data: &[u8]) -> Option<Action> {
         self.status = None;
 
         for input in self.input_filter.feed(data) {
@@ -268,7 +288,8 @@ impl Session {
         let _ = self.mode_tx.send(modes);
     }
 
-    fn render(&self, frame: &mut Frame) {
+    /// Render the console; `notice` tells what the UI is busy with, if anything
+    fn render(&self, frame: &mut Frame, notice: Option<&str>) {
         let area = frame.area();
         let size = self.size_setting.resolve(area.as_size());
         let term_area = Rect::new(
@@ -285,25 +306,21 @@ impl Session {
             frame.set_cursor_position((cursor.1 + term_area.x, cursor.0 + term_area.y));
         }
 
-        let status = match (&self.status, &self.output) {
-            (Some(status), _) => Some(status.as_str()),
-            (None, None) => Some("Console closed"),
-            (None, Some(_)) => None,
+        let error_style = Style::reset().bg(Color::LightRed).fg(Color::Black);
+        let status = match (notice, &self.status, &self.output) {
+            (Some(notice), _, _) => Some((notice, Style::reset().reversed())),
+            (None, Some(status), _) => Some((status.as_str(), error_style)),
+            (None, None, None) => Some(("Console closed", error_style)),
+            (None, None, Some(_)) => None,
         };
-        if let Some(status) = status {
+        if let Some((status, style)) = status {
             let line = Rect::new(
                 term_area.x,
                 term_area.bottom().saturating_sub(1),
                 term_area.width,
                 1,
             );
-            frame.render_widget(
-                Span::styled(
-                    format!(" {status} "),
-                    Style::reset().bg(Color::LightRed).fg(Color::Black),
-                ),
-                line,
-            );
+            frame.render_widget(Span::styled(format!(" {status} "), style), line);
         }
     }
 }
@@ -381,7 +398,8 @@ impl DevicePicker {
         }
     }
 
-    fn handle_input(&mut self, data: &[u8]) -> Option<PickerAction> {
+    /// Handle keyboard input; while `busy` opening a device only q works
+    fn handle_input(&mut self, data: &[u8], busy: bool) -> Option<PickerAction> {
         self.pending.extend_from_slice(data);
         let (keys, used) = picker_keys(&self.pending);
         self.pending.drain(..used);
@@ -390,7 +408,7 @@ impl DevicePicker {
             let selected = self.list_state.selected().unwrap_or(0);
             match key {
                 PickerKey::Back => return Some(PickerAction::Back),
-                _ if self.waiting.is_some() => {}
+                _ if busy => {}
                 PickerKey::Up => self.list_state.select(Some(selected.saturating_sub(1))),
                 PickerKey::Down => self
                     .list_state
@@ -402,8 +420,8 @@ impl DevicePicker {
     }
 
     /// Render the list; `can_go_back` tells whether q returns to a running
-    /// session rather than quitting
-    fn render(&mut self, frame: &mut Frame, can_go_back: bool) {
+    /// session rather than quitting, and `notice` what the UI is busy with
+    fn render(&mut self, frame: &mut Frame, can_go_back: bool, notice: Option<&str>) {
         let title = if can_go_back {
             " Select a device (↑/↓ or j/k to move, Enter to select, q to go back) "
         } else {
@@ -418,7 +436,12 @@ impl DevicePicker {
             .highlight_symbol("> ");
         frame.render_stateful_widget(list, list_area, &mut self.list_state);
 
-        if let Some(waiting) = &self.waiting {
+        if let Some(notice) = notice {
+            frame.render_widget(
+                Paragraph::new(format!("{notice}... (q to cancel)")),
+                message_area,
+            );
+        } else if let Some(waiting) = &self.waiting {
             frame.render_widget(
                 Paragraph::new(format!(
                     "Waiting for the console of {}... (q to cancel)",
@@ -438,6 +461,30 @@ impl DevicePicker {
     }
 }
 
+/// A picked device, with its console opened if it is available
+enum Picked {
+    Open(OpenConsole),
+    Unavailable(Device, DeviceConsole),
+}
+
+enum JobResult {
+    /// Devices to switch to
+    Devices(anyhow::Result<Vec<Item>>),
+    /// A device picked from the list
+    Picked {
+        name: String,
+        result: anyhow::Result<Box<Picked>>,
+    },
+}
+
+/// A request to the server, made while the UI keeps running so that a slow or
+/// unresponsive server doesn't freeze it
+struct Job {
+    /// What the UI is busy with, shown until the job is done
+    description: String,
+    future: BoxFuture<'static, JobResult>,
+}
+
 struct App {
     boardswarm: Boardswarm,
     console_args: DeviceConsoleArgs,
@@ -449,28 +496,32 @@ struct App {
     session: Option<Box<Session>>,
     /// Shown instead of the session while picking a device
     picker: Option<DevicePicker>,
+    /// Server request in progress, if any
+    job: Option<Job>,
 }
 
 impl App {
-    async fn handle_input(&mut self, data: &[u8]) -> Option<Action> {
+    fn handle_input(&mut self, data: &[u8]) -> Option<Action> {
         let Some(picker) = &mut self.picker else {
             let session = self.session.as_mut()?;
-            return match session.handle_input(data).await {
+            return match session.handle_input(data) {
                 Some(Action::SwitchDevice) => {
-                    self.switch_device().await;
+                    self.switch_device();
                     None
                 }
                 action => action,
             };
         };
 
-        match picker.handle_input(data)? {
+        let busy = self.job.is_some() || picker.waiting.is_some();
+        match picker.handle_input(data, busy)? {
             PickerAction::Select(index) => {
                 let item = picker.items[index].clone();
-                self.select(item).await;
+                self.select(item);
             }
             PickerAction::Back => {
-                if picker.waiting.take().is_none() {
+                // q first cancels opening or waiting for a device
+                if self.job.take().is_none() && picker.waiting.take().is_none() {
                     self.picker = None;
                     if self.session.is_none() {
                         return Some(Action::Quit);
@@ -481,24 +532,20 @@ impl App {
         None
     }
 
-    /// Show the device picker over the running session, which keeps running
-    /// until another device is picked
-    async fn switch_device(&mut self) {
-        let Some(session) = &mut self.session else {
-            return;
-        };
-        match self.boardswarm.list(ItemType::Device).await {
-            Ok(items) if items.is_empty() => {
-                session.status = Some("No devices available on the server".to_string())
+    /// List the devices to show the device picker over the running session,
+    /// which keeps running until another device is picked
+    fn switch_device(&mut self) {
+        let mut boardswarm = self.boardswarm.clone();
+        self.job = Some(Job {
+            description: "Listing devices".to_string(),
+            future: async move {
+                JobResult::Devices(boardswarm.list(ItemType::Device).await.map_err(Into::into))
             }
-            Ok(items) => {
-                self.picker = Some(DevicePicker::new(items, Some(session.device.id())));
-            }
-            Err(e) => session.status = Some(format!("Failed to list devices: {e}")),
-        }
+            .boxed(),
+        });
     }
 
-    async fn select(&mut self, item: Item) {
+    fn select(&mut self, item: Item) {
         // Picking the device that is already open goes back to it, unless its
         // console has closed, in which case it is opened again
         if self
@@ -510,55 +557,96 @@ impl App {
             return;
         }
 
-        let found = async {
-            let device = DeviceBuilder::from_client(self.boardswarm.clone())
-                .by_id(item.id)
-                .await?;
-            let console = self.console_args.find(&device)?;
-            anyhow::Ok((device, console))
-        }
-        .await;
-
-        match found {
-            Ok((device, console)) if console.available() => self.start(device, console).await,
-            Ok((device, console)) if self.console_args.wait => {
-                if let Some(picker) = &mut self.picker {
-                    picker.waiting = Some(Waiting {
-                        name: item.name,
-                        device,
-                        console,
-                    });
+        let boardswarm = self.boardswarm.clone();
+        let console_args = self.console_args.clone();
+        let description = format!("Opening {}", item.name);
+        let future = async move {
+            let result = async {
+                let device = DeviceBuilder::from_client(boardswarm)
+                    .by_id(item.id)
+                    .await?;
+                let console = console_args.find(&device)?;
+                if !console.available() {
+                    return Ok(Picked::Unavailable(device, console));
                 }
+                Ok(Picked::Open(open_console(device, console).await?))
             }
-            Ok(_) => self.show_error(format!("Console of {} not available", item.name)),
-            Err(e) => self.show_error(format!("{e:#}")),
+            .await;
+            JobResult::Picked {
+                name: item.name,
+                result: result.map(Box::new),
+            }
+        };
+        self.job = Some(Job {
+            description,
+            future: future.boxed(),
+        });
+    }
+
+    fn console_available(&mut self) {
+        if let Some(waiting) = self.picker.as_mut().and_then(|p| p.waiting.take()) {
+            let description = format!("Opening {}", waiting.name);
+            let future = async move {
+                let result = open_console(waiting.device, waiting.console).await;
+                JobResult::Picked {
+                    name: waiting.name,
+                    result: result.map(|open| Box::new(Picked::Open(open))),
+                }
+            };
+            self.job = Some(Job {
+                description,
+                future: future.boxed(),
+            });
         }
     }
 
-    /// Open a session on the console, replacing the running one if any, and
+    fn job_done(&mut self, result: JobResult) {
+        self.job = None;
+        match result {
+            JobResult::Devices(Ok(items)) if items.is_empty() => {
+                self.session_status("No devices available on the server".to_string())
+            }
+            JobResult::Devices(Ok(items)) => {
+                let current = self.session.as_ref().map(|session| session.device.id());
+                self.picker = Some(DevicePicker::new(items, current));
+            }
+            JobResult::Devices(Err(e)) => {
+                self.session_status(format!("Failed to list devices: {e}"))
+            }
+            JobResult::Picked { name, result } => match result.map(|picked| *picked) {
+                Ok(Picked::Open(open)) => self.start(open),
+                Ok(Picked::Unavailable(device, console)) => match &mut self.picker {
+                    Some(picker) if self.console_args.wait => {
+                        picker.waiting = Some(Waiting {
+                            name,
+                            device,
+                            console,
+                        })
+                    }
+                    _ => self.show_error(format!("Console of {name} not available")),
+                },
+                Err(e) => self.show_error(format!("{e:#}")),
+            },
+        }
+    }
+
+    /// Start a session on the console, replacing the running one if any, and
     /// leave the device picker
-    async fn start(&mut self, device: Device, console: DeviceConsole) {
-        match Session::new(
-            device,
-            console,
+    fn start(&mut self, open: OpenConsole) {
+        let session = Session::new(
+            open,
             self.size_setting.clone(),
             self.scrollback_lines,
             self.area,
             self.status_tx.clone(),
-        )
-        .await
-        {
-            Ok(session) => {
-                self.session = Some(Box::new(session));
-                self.picker = None;
-            }
-            Err(e) => self.show_error(format!("{e:#}")),
-        }
+        );
+        self.session = Some(Box::new(session));
+        self.picker = None;
     }
 
-    async fn console_available(&mut self) {
-        if let Some(waiting) = self.picker.as_mut().and_then(|p| p.waiting.take()) {
-            self.start(waiting.device, waiting.console).await;
+    fn session_status(&mut self, status: String) {
+        if let Some(session) = &mut self.session {
+            session.status = Some(status);
         }
     }
 
@@ -569,11 +657,19 @@ impl App {
     }
 
     fn render(&mut self, frame: &mut Frame) {
+        let notice = self.job.as_ref().map(|job| job.description.as_str());
         if let Some(picker) = &mut self.picker {
-            picker.render(frame, self.session.is_some());
+            picker.render(frame, self.session.is_some(), notice);
         } else if let Some(session) = &self.session {
-            session.render(frame);
+            session.render(frame, notice);
         }
+    }
+}
+
+async fn job_result(job: &mut Option<Job>) -> JobResult {
+    match job {
+        Some(job) => (&mut job.future).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -604,6 +700,12 @@ pub async fn run_ui(
     terminal_size_setting: TerminalSizeSetting,
     scrollback_lines: usize,
 ) -> anyhow::Result<()> {
+    // Open the given console before taking over the terminal, so ^c still
+    // works if the server doesn't answer
+    let target = match target {
+        Some((device, console)) => Some(open_console(device, console).await?),
+        None => None,
+    };
     let picker = if target.is_none() {
         let items = boardswarm.list(ItemType::Device).await?;
         if items.is_empty() {
@@ -625,6 +727,7 @@ pub async fn run_ui(
         status_tx,
         session: None,
         picker,
+        job: None,
     };
     let result = run(&mut tui, &mut app, target, status_rx).await;
     ratatui::restore();
@@ -634,23 +737,14 @@ pub async fn run_ui(
 async fn run(
     tui: &mut DefaultTerminal,
     app: &mut App,
-    target: Option<(Device, DeviceConsole)>,
+    target: Option<OpenConsole>,
     mut status_rx: UnboundedReceiver<String>,
 ) -> anyhow::Result<()> {
     let mut input = ReaderStream::new(tokio::io::stdin());
     let mut resized = signal(SignalKind::window_change())?;
 
-    if let Some((device, console)) = target {
-        let session = Session::new(
-            device,
-            console,
-            app.size_setting.clone(),
-            app.scrollback_lines,
-            app.area,
-            app.status_tx.clone(),
-        )
-        .await?;
-        app.session = Some(Box::new(session));
+    if let Some(open) = target {
+        app.start(open);
     }
 
     loop {
@@ -665,7 +759,7 @@ async fn run(
                 let Some(data) = data.transpose()? else {
                     break;
                 };
-                if let Some(Action::Quit) = app.handle_input(&data).await {
+                if let Some(Action::Quit) = app.handle_input(&data) {
                     break;
                 }
             }
@@ -674,7 +768,8 @@ async fn run(
                     session.process_output(&data);
                 }
             }
-            _ = console_available(&app.picker) => app.console_available().await,
+            _ = console_available(&app.picker) => app.console_available(),
+            result = job_result(&mut app.job) => app.job_done(result),
             Some(status) = status_rx.recv() => {
                 if let Some(session) = &mut app.session {
                     session.status = Some(status);
@@ -766,7 +861,7 @@ mod test {
             None,
         );
         for data in [&b"\x1b"[..], b"[", b"B", b"\x1b", b"[B"] {
-            assert!(picker.handle_input(data).is_none());
+            assert!(picker.handle_input(data, false).is_none());
         }
         assert_eq!(picker.list_state.selected(), Some(2));
         assert_eq!(keys(b"x"), Vec::<&str>::new());
