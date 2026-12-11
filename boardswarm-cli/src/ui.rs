@@ -6,7 +6,7 @@ use boardswarm_client::{
 };
 use boardswarm_protocol::{Item, ItemType};
 use bytes::Bytes;
-use futures::{SinkExt, StreamExt, stream::BoxStream};
+use futures::{StreamExt, stream::BoxStream};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout, Rect, Size},
@@ -149,7 +149,10 @@ struct Session {
     size_setting: TerminalSizeSetting,
     /// Console output, None once the console has closed it
     output: Option<BoxStream<'static, Bytes>>,
-    input_tx: futures::channel::mpsc::Sender<Bytes>,
+    /// Keyboard input for the console. Unbounded so a console that is slow
+    /// to take input doesn't hold up the UI; input is only queued as fast as
+    /// the user types or pastes it.
+    input_tx: futures::channel::mpsc::UnboundedSender<Bytes>,
     input_filter: InputFilter,
     /// Mode changes, made one after the other in the background
     mode_tx: UnboundedSender<&'static [&'static str]>,
@@ -168,7 +171,7 @@ impl Session {
     ) -> anyhow::Result<Self> {
         let output = console.stream_output().await?.boxed();
 
-        let (input_tx, input_rx) = futures::channel::mpsc::channel(16);
+        let (input_tx, input_rx) = futures::channel::mpsc::unbounded();
         tokio::spawn(async move {
             let _ = console.stream_input(input_rx).await;
         });
@@ -236,7 +239,7 @@ impl Session {
         for input in self.input_filter.feed(data) {
             match input {
                 Input::Console(data) => {
-                    if self.input_tx.send(data.into()).await.is_err() {
+                    if self.input_tx.unbounded_send(data.into()).is_err() {
                         self.status = Some("Console input closed".to_string());
                     }
                 }
