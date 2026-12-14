@@ -14,7 +14,7 @@ anyhow = "1.0.68"
 bytes = "1.11.1"
 clap = { version = "4.5", features = ["derive"] }
 futures = "0.3.31"
-vt100 = "0.16"
+vt100 = "0.18"
 nix = { version = "0.32.0", features = ["term"] }
 boardswarm-protocol = { version = "0.0.1", path = "../boardswarm-protocol" }
 boardswarm-client = { version = "0.0.1", path = "../boardswarm-client" }
