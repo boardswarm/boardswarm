@@ -479,19 +479,23 @@ struct DeviceConsoleArgs {
 }
 
 impl DeviceConsoleArgs {
-    async fn open(
+    fn find(
         &self,
         device: &boardswarm_client::device::Device,
     ) -> anyhow::Result<boardswarm_client::device::DeviceConsole> {
         let console = if let Some(c) = &self.console {
-            device
-                .console_by_name(c)
-                .ok_or_else(|| anyhow::anyhow!("Console not found"))?
+            device.console_by_name(c)
         } else {
-            device
-                .console()
-                .ok_or_else(|| anyhow::anyhow!("Console not found"))?
+            device.console()
         };
+        console.ok_or_else(|| anyhow::anyhow!("Console not found"))
+    }
+
+    async fn open(
+        &self,
+        device: &boardswarm_client::device::Device,
+    ) -> anyhow::Result<boardswarm_client::device::DeviceConsole> {
+        let console = self.find(device)?;
         if !console.available() {
             if self.wait {
                 eprintln!("Waiting for console..");
@@ -735,11 +739,11 @@ enum Command {
         #[clap(long, short)]
         verbose: bool,
     },
-    /// Open the UI for a given device
+    /// Open the UI for a given device, or pick one from a list
     Ui {
         #[arg(value_parser = parse_device)]
-        /// The device to use
-        device: DeviceArg,
+        /// The device to use. If not given, a list of devices to pick from is shown
+        device: Option<DeviceArg>,
         #[command(flatten)]
         console: DeviceConsoleArgs,
         /// Terminal size, with the possible formats:
@@ -1456,13 +1460,19 @@ async fn main() -> anyhow::Result<()> {
             terminal_size,
             scrollback_lines,
         } => {
-            let device = device
-                .device(boardswarm)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("Device not found"))?;
+            let target = match device {
+                Some(device) => {
+                    let device = device
+                        .device(boardswarm.clone())
+                        .await?
+                        .ok_or_else(|| anyhow::anyhow!("Device not found"))?;
+                    let console = console.open(&device).await?;
+                    Some((device, console))
+                }
+                None => None,
+            };
 
-            let console = console.open(&device).await?;
-            ui::run_ui(device, console, terminal_size, scrollback_lines).await
+            ui::run_ui(boardswarm, target, console, terminal_size, scrollback_lines).await
         }
     }
 }
