@@ -3,12 +3,7 @@ use std::{num::ParseIntError, str::FromStr};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt, pin_mut, ready};
-use ratatui::{
-    Terminal as TuiTerminal,
-    backend::CrosstermBackend,
-    layout::{Rect, Size},
-    widgets::{Block, Borders},
-};
+use ratatui::{Terminal as TuiTerminal, backend::CrosstermBackend, layout::Size};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::sync::ReusableBoxFuture;
@@ -20,6 +15,7 @@ struct Terminal {
     parser: vt100::Parser,
     tui: TuiTerminal<CrosstermBackend<std::io::Stdout>>,
     size_setting: TerminalSizeSetting,
+    term_state: ui_term::UiTermState,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,6 +88,7 @@ impl Terminal {
             parser,
             tui,
             size_setting,
+            term_state: ui_term::UiTermState::default(),
         };
         this.update().await;
         this
@@ -143,24 +140,13 @@ impl Terminal {
             .screen_mut()
             .set_size(term_size.height, term_size.width);
 
-        let screen = self.parser.screen();
-        let term = ui_term::UiTerm::new(screen);
-        self.tui
-            .draw(|f| {
-                let area = f.area();
-                let term_area = Rect::new(
-                    0,
-                    0,
-                    term_size.width.min(area.width),
-                    term_size.height.min(area.height),
-                );
-                f.render_widget(term, term_area);
-                if !screen.hide_cursor() && screen.scrollback() == 0 {
-                    let cursor = screen.cursor_position();
-                    f.set_cursor_position((cursor.1 + term_area.x, cursor.0 + term_area.y));
-                }
-            })
-            .unwrap();
+        ui_term::draw(
+            &mut self.tui,
+            self.parser.screen(),
+            term_size,
+            &mut self.term_state,
+        )
+        .unwrap();
     }
 }
 
@@ -246,11 +232,10 @@ pub async fn run_ui(
 ) -> anyhow::Result<()> {
     let mut terminal = ratatui::init();
 
-    terminal.draw(|f| {
-        let area = f.area();
-        let block = Block::default().title("Block").borders(Borders::ALL);
-        f.render_widget(block, area);
-    })?;
+    // Start from a blank screen. The console widget only paints cells that have
+    // content and leaves trailing cells untouched, so anything left here would
+    // otherwise linger on the terminal.
+    terminal.clear()?;
 
     let stdin = tokio::io::stdin();
     let stdin_termios = nix::sys::termios::tcgetattr(&stdin).unwrap();
