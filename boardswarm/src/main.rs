@@ -1226,15 +1226,25 @@ async fn main() -> anyhow::Result<()> {
             boardswarm_protocol::boardswarm_server::BoardswarmServer::new(server.clone()),
         );
 
+    // Responses often go out in more than one write, e.g. the headers before
+    // the body is ready. Without TCP_NODELAY the kernel holds a later small
+    // write back until the peer acknowledges the earlier one, and the peer
+    // delays that acknowledgement by up to 40 ms on Linux.
     if let Some(cert) = config.server.certificate {
         info!("Server listening on {}", listen_addr);
         let tls_config =
             axum_server::tls_rustls::RustlsConfig::from_pem_file(cert.chain, cert.key).await?;
 
-        let s = axum_server::bind_rustls(listen_addr, tls_config).serve(router.into_make_service());
+        let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(tls_config)
+            .acceptor(axum_server::accept::NoDelayAcceptor::new());
+        let s = axum_server::bind(listen_addr)
+            .acceptor(acceptor)
+            .serve(router.into_make_service());
         tokio::join!(local, s).1?;
     } else {
-        let s = axum_server::bind(listen_addr).serve(router.into_make_service());
+        let s = axum_server::bind(listen_addr)
+            .acceptor(axum_server::accept::NoDelayAcceptor::new())
+            .serve(router.into_make_service());
         tokio::join!(local, s).1?;
     }
 
