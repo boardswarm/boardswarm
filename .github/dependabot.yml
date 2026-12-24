@@ -4,6 +4,8 @@ updates:
   directory: /
   schedule:
     interval: weekly
+  cooldown:
+    default-days: 3
 # Dependabot's default versioning-strategy for cargo is
 # "increase-if-necessary" (dependabot/dependabot-core#14306), which only
 # changes Cargo.toml when a release falls outside the current
@@ -13,3 +15,5 @@ updates:
   directory: /
   schedule:
     interval: weekly
+  cooldown:
+    default-days: 3
